@@ -34,6 +34,10 @@ ENV/
 # Logs and databases
 *.log
 bot.log
+data/
+*.db
+*.db-wal
+*.db-shm
 
 # Deploy archives & temp files
 *.zip

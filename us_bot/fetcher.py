@@ -10,7 +10,7 @@ import logging
 logger = logging.getLogger(__name__)
 
 
-def get_us_stock_data(ticker_symbol: str, period: str = "6mo") -> Tuple[Optional[pd.DataFrame], Dict[str, Any]]:
+def get_us_stock_data(ticker_symbol: str, period: str = "1y") -> Tuple[Optional[pd.DataFrame], Dict[str, Any]]:
     """
     Fetch historical daily OHLCV data and valuation metrics for a given US stock ticker.
 

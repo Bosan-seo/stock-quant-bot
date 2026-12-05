@@ -185,13 +185,111 @@ def fetch_naver_fundamentals(ticker_code: str) -> Dict[str, Any]:
             result["eps"] = clean_num(infos.get("EPS"))
             result["bps"] = clean_num(infos.get("BPS"))
             result["div"] = clean_num(infos.get("배당수익률"))
+            result["deal_trends"] = i_data.get("dealTrendInfos", [])
     except Exception as e:
         logger.debug(f"Naver integration fetch note for {ticker_code}: {e}")
 
     return result
 
 
-def get_kr_stock_data(ticker_code: str, days: int = 180) -> Tuple[Optional[pd.DataFrame], Dict[str, Any]]:
+def get_kr_investor_supply(
+    ticker_code: str,
+    deal_trends: Optional[List[Dict[str, Any]]] = None,
+    days: int = 14,
+) -> Dict[str, Any]:
+    """
+    Compute recent 5-trading-day foreign & institutional investor consecutive net-buy days
+    and net-buy intensity using pykrx `get_market_trading_value_by_date` (primary)
+    with Naver Finance `dealTrendInfos` fallback.
+    """
+    end_date = datetime.now().strftime("%Y%m%d")
+    start_date = (datetime.now() - timedelta(days=days)).strftime("%Y%m%d")
+
+    f_vals: List[float] = []
+    i_vals: List[float] = []
+
+    # 1. Primary: pykrx get_market_trading_value_by_date
+    if stock is not None:
+        try:
+            t_df = stock.get_market_trading_value_by_date(start_date, end_date, ticker_code)
+            if t_df is not None and not t_df.empty:
+                recent = t_df.tail(5)
+                f_col = "외국인합계" if "외국인합계" in recent.columns else ("외국인" if "외국인" in recent.columns else None)
+                i_col = "기관합계" if "기관합계" in recent.columns else None
+                if f_col:
+                    f_vals = [float(x) for x in recent[f_col].tolist()]
+                if i_col:
+                    i_vals = [float(x) for x in recent[i_col].tolist()]
+        except Exception as e:
+            logger.debug(f"pykrx trading value note for {ticker_code}: {e}")
+
+    # 2. Fallback: Naver Finance dealTrendInfos (ordered newest -> oldest)
+    if (not f_vals or not i_vals) and deal_trends:
+        def _parse_signed_num(val: Any) -> float:
+            if val is None:
+                return 0.0
+            s = str(val).replace(",", "").replace("+", "").strip()
+            try:
+                return float(s)
+            except Exception:
+                return 0.0
+
+        recent_dt = list(reversed(deal_trends[:5]))  # oldest -> newest
+        f_vals = []
+        i_vals = []
+        for row in recent_dt:
+            close_p = _parse_signed_num(row.get("closePrice")) or 1.0
+            f_qty = _parse_signed_num(row.get("foreignerPureBuyQuant"))
+            o_qty = _parse_signed_num(row.get("organPureBuyQuant"))
+            f_vals.append(f_qty * close_p)
+            i_vals.append(o_qty * close_p)
+
+    def _consec_streak(vals: List[float]) -> int:
+        if not vals:
+            return 0
+        # Positive for consecutive net buy days from latest backwards, negative for net sell
+        latest = vals[-1]
+        if latest == 0:
+            return 0
+        sign = 1 if latest > 0 else -1
+        streak = 0
+        for v in reversed(vals):
+            if (sign > 0 and v > 0) or (sign < 0 and v < 0):
+                streak += 1
+            else:
+                break
+        return streak * sign
+
+    f_consec = _consec_streak(f_vals)
+    i_consec = _consec_streak(i_vals)
+    f_buy_days = sum(1 for v in f_vals if v > 0)
+    i_buy_days = sum(1 for v in i_vals if v > 0)
+    f_net_5d_eok = round(sum(f_vals) / 1e8, 1) if f_vals else 0.0
+    i_net_5d_eok = round(sum(i_vals) / 1e8, 1) if i_vals else 0.0
+
+    # Summary string
+    if not f_vals and not i_vals:
+        summary = "수급 데이터 미집계"
+    else:
+        f_tag = f"외인 {f_consec:+d}일" if f_consec != 0 else "외인 보합"
+        i_tag = f"기관 {i_consec:+d}일" if i_consec != 0 else "기관 보합"
+        summary = (
+            f"{f_tag}(5일 중 {f_buy_days}일 순매수, {f_net_5d_eok:+.1f}억) / "
+            f"{i_tag}(5일 중 {i_buy_days}일 순매수, {i_net_5d_eok:+.1f}억)"
+        )
+
+    return {
+        "foreign_consec_days": f_consec,
+        "inst_consec_days": i_consec,
+        "foreign_buy_days_5d": f_buy_days,
+        "inst_buy_days_5d": i_buy_days,
+        "foreign_net_5d_eok": f_net_5d_eok,
+        "inst_net_5d_eok": i_net_5d_eok,
+        "supply_summary": summary,
+    }
+
+
+def get_kr_stock_data(ticker_code: str, days: int = 240) -> Tuple[Optional[pd.DataFrame], Dict[str, Any]]:
     """
     Fetch historical daily OHLCV data and valuation metrics for a given KRX stock code.
     """
@@ -257,6 +355,11 @@ def get_kr_stock_data(ticker_code: str, days: int = 180) -> Tuple[Optional[pd.Da
         "eps": naver_info.get("eps"),
         "bps": naver_info.get("bps"),
         "div": naver_info.get("div"),
+        "supply": get_kr_investor_supply(
+            ticker_code,
+            deal_trends=naver_info.get("deal_trends"),
+            days=14,
+        ),
     }
 
     # If Naver failed, try yfinance fundamentals as fallback

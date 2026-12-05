@@ -1,0 +1,17 @@
+[Unit]
+Description=Sidecar Master DevOps Control Telegram Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bosani02
+WorkingDirectory=/home/bosani02/stock_bot_project
+Environment="PYTHONUNBUFFERED=1"
+ExecStart=/home/bosani02/stock_bot_project/venv/bin/python /home/bosani02/stock_bot_project/ops_bot.py
+Restart=always
+RestartSec=5
+MemoryMax=80M
+
+[Install]
+WantedBy=multi-user.target

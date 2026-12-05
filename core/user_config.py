@@ -1,18 +1,13 @@
 """
 User preference and analysis style configuration module.
-Persists settings such as diagnosis style (STANDARD, CONSERVATIVE, MOMENTUM, MACRO) in a JSON file.
+Persists settings such as diagnosis style (STANDARD, CONSERVATIVE, MOMENTUM, MACRO)
+in the unified SQLite WAL database (`settings` table).
 """
-import os
-import json
 import logging
 from typing import Dict, Any
+from core.database import get_setting, set_setting
 
 logger = logging.getLogger(__name__)
-
-CONFIG_FILE_PATH = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "user_config.json"
-)
 
 # Supported analysis styles
 STYLE_STANDARD = "STANDARD"          # ⚖️ 스탠다드 (균형잡힌 퀀트)
@@ -27,56 +22,37 @@ STYLE_NAMES = {
     STYLE_MACRO: "🧠 매크로/스토리 (시황·거시 연계)"
 }
 
-DEFAULT_CONFIG: Dict[str, Any] = {
-    "analysis_style": STYLE_STANDARD
-}
-
 
 def load_user_config() -> Dict[str, Any]:
-    """Load configuration from JSON file or return defaults."""
-    if not os.path.exists(CONFIG_FILE_PATH):
-        save_user_config(DEFAULT_CONFIG)
-        return DEFAULT_CONFIG.copy()
-
-    try:
-        with open(CONFIG_FILE_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            if not isinstance(data, dict):
-                return DEFAULT_CONFIG.copy()
-            data.setdefault("analysis_style", STYLE_STANDARD)
-            return data
-    except Exception as e:
-        logger.error(f"Failed to load user config: {e}")
-        return DEFAULT_CONFIG.copy()
+    """Load configuration from SQLite settings table."""
+    style = get_setting("analysis_style", STYLE_STANDARD)
+    if style not in STYLE_NAMES:
+        style = STYLE_STANDARD
+    return {"analysis_style": style}
 
 
 def save_user_config(config: Dict[str, Any]) -> bool:
-    """Save configuration to JSON file."""
-    try:
-        with open(CONFIG_FILE_PATH, "w", encoding="utf-8") as f:
-            json.dump(config, f, ensure_ascii=False, indent=2)
-        return True
-    except Exception as e:
-        logger.error(f"Failed to save user config: {e}")
-        return False
+    """Save configuration dictionary into SQLite settings table."""
+    ok = True
+    for k, v in config.items():
+        if not set_setting(str(k), str(v)):
+            ok = False
+    return ok
 
 
 def get_current_style() -> str:
     """Return currently active analysis style code."""
-    config = load_user_config()
-    style = config.get("analysis_style", STYLE_STANDARD)
+    style = get_setting("analysis_style", STYLE_STANDARD)
     if style not in STYLE_NAMES:
         return STYLE_STANDARD
     return style
 
 
 def set_current_style(style: str) -> bool:
-    """Update active analysis style."""
+    """Update active analysis style in SQLite."""
     if style not in STYLE_NAMES:
         return False
-    config = load_user_config()
-    config["analysis_style"] = style
-    return save_user_config(config)
+    return set_setting("analysis_style", style)
 
 
 def get_style_name(style: str) -> str:

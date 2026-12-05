@@ -82,23 +82,19 @@ def answer_callback_query(callback_query_id: str, text: Optional[str] = None) ->
 
 
 def get_menu_markup_dict() -> Dict[str, Any]:
-    """Return JSON-serializable inline keyboard markup."""
+    """Return JSON-serializable inline keyboard markup (Plan B: 5 Buttons)."""
     return {
         "inline_keyboard": [
             [
-                {"text": "🇺🇸 미국장 요약", "callback_data": "btn_us"},
-                {"text": "🇰🇷 국내장 요약", "callback_data": "btn_kr"},
+                {"text": "🇺🇸 미국 증시 브리핑", "callback_data": "btn_us"},
+                {"text": "🇰🇷 국내 증시 브리핑", "callback_data": "btn_kr"},
             ],
             [
                 {"text": "🎯 퀀트 유망주 발굴", "callback_data": "btn_screener"},
-                {"text": "📅 경제 일정 & 실적 D-Day", "callback_data": "btn_calendar"},
+                {"text": "📅 경제 일정 & D-Day", "callback_data": "btn_calendar"},
             ],
             [
-                {"text": "📊 매크로 & 환율", "callback_data": "btn_macro"},
-                {"text": "⭐ 내 관심종목", "callback_data": "btn_watchlist"},
-            ],
-            [
-                {"text": "💡 사용 가이드", "callback_data": "btn_help"},
+                {"text": "⚙️ AI 진단 스타일 설정", "callback_data": "btn_style_menu"},
             ]
         ]
     }
@@ -143,9 +139,7 @@ async def handle_webhook(request: Request):
                 send_tg_message(chat_id, report, get_menu_markup_dict())
 
             elif cq_data == "btn_watchlist":
-                us_w = get_watchlist("us")
-                kr_w = get_watchlist("kr")
-                report = format_watchlist_summary(us_w, kr_w)
+                report = format_watchlist_summary()
                 send_tg_message(chat_id, report, get_menu_markup_dict())
 
             elif cq_data == "btn_us":
@@ -219,27 +213,23 @@ async def handle_webhook(request: Request):
                 send_tg_message(chat_id, report, get_menu_markup_dict())
 
             elif text.startswith("/list"):
-                us_w = get_watchlist("us")
-                kr_w = get_watchlist("kr")
-                report = format_watchlist_summary(us_w, kr_w)
+                report = format_watchlist_summary()
                 send_tg_message(chat_id, report, get_menu_markup_dict())
 
             elif text.startswith("/add"):
                 parts = text.split(maxsplit=1)
                 if len(parts) > 1:
                     query = parts[1].strip()
-                    # auto route
                     from core.router import route_stock_query
                     from kr_bot.fetcher import find_kr_ticker_code
                     market, target = route_stock_query(query)
                     if market == "KR":
                         code = find_kr_ticker_code(target)
                         target_code = code if code else target
-                        add_to_watchlist("kr", target_code)
-                        send_tg_message(chat_id, f"✅ 국내 관심종목에 **{target_code}** 추가 완료!", get_menu_markup_dict())
+                        success, msg = add_to_watchlist(target_code, market="kr")
                     else:
-                        add_to_watchlist("us", target.upper())
-                        send_tg_message(chat_id, f"✅ 미국 관심종목에 **{target.upper()}** 추가 완료!", get_menu_markup_dict())
+                        success, msg = add_to_watchlist(target.upper(), market="us")
+                    send_tg_message(chat_id, msg, get_menu_markup_dict())
                 else:
                     send_tg_message(chat_id, "⚠️ 추가할 종목을 입력해주세요. 예: `/add TSLA` 또는 `/add 카카오`")
 
@@ -247,11 +237,8 @@ async def handle_webhook(request: Request):
                 parts = text.split(maxsplit=1)
                 if len(parts) > 1:
                     target = parts[1].strip()
-                    removed = remove_from_watchlist(target)
-                    if removed:
-                        send_tg_message(chat_id, f"🗑️ 관심종목에서 **{target}** 삭제 완료!", get_menu_markup_dict())
-                    else:
-                        send_tg_message(chat_id, f"⚠️ 관심종목에서 **{target}**을 찾을 수 없습니다.", get_menu_markup_dict())
+                    success, msg = remove_from_watchlist(target)
+                    send_tg_message(chat_id, msg, get_menu_markup_dict())
                 else:
                     send_tg_message(chat_id, "⚠️ 삭제할 종목을 입력해주세요. 예: `/del TSLA`")
 

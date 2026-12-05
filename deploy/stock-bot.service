@@ -1,0 +1,17 @@
+[Unit]
+Description=AI Quant Stock Assistant Telegram Bot v2.0
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bosani02
+WorkingDirectory=/home/bosani02/stock_bot_project
+Environment="PYTHONUNBUFFERED=1"
+ExecStart=/home/bosani02/stock_bot_project/venv/bin/python /home/bosani02/stock_bot_project/interactive_bot.py
+Restart=always
+RestartSec=5
+MemoryMax=760M
+
+[Install]
+WantedBy=multi-user.target

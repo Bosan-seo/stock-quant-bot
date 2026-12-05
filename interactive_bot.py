@@ -12,7 +12,8 @@ import sys
 import logging
 import asyncio
 from datetime import datetime
-from typing import List, Optional
+from typing import List, Optional, Tuple
+import io
 
 # Ensure standard output streams support UTF-8 on Windows
 if sys.stdout and hasattr(sys.stdout, "reconfigure"):
@@ -51,13 +52,20 @@ from core.watchlist import get_watchlist, add_to_watchlist, remove_from_watchlis
 from core.router import route_stock_query
 from core.screener import run_quant_screener, format_screener_report
 from core.calendar import format_economic_calendar_report
-from us_bot.main import analyze_us_stock, DEFAULT_WATCHLIST as US_DEFAULT_WATCHLIST
-from kr_bot.main import analyze_kr_stock, DEFAULT_KR_WATCHLIST
+from us_bot.main import analyze_us_stock, analyze_us_stock_with_chart, DEFAULT_WATCHLIST as US_DEFAULT_WATCHLIST
+from kr_bot.main import analyze_kr_stock, analyze_kr_stock_with_chart, DEFAULT_KR_WATCHLIST
 from kr_bot.fetcher import find_kr_ticker_code
 from core.user_config import (
     get_current_style, set_current_style, get_style_name,
     STYLE_STANDARD, STYLE_CONSERVATIVE, STYLE_MOMENTUM, STYLE_MACRO
 )
+from core.portfolio import (
+    buy_portfolio_position,
+    sell_portfolio_position,
+    format_portfolio_report,
+    format_signal_stats_report,
+)
+from core.scheduler import register_scheduled_jobs
 
 # Configure logging
 logging.basicConfig(
@@ -203,10 +211,12 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "• `보수적 가치/배당` : 원금 보존 및 하방 리스크/고평가 경고 중심\n"
         "• `공격적 모멘텀` : 20일선 돌파 및 단기 추세/돌파 매매 중심\n"
         "• `매크로/스토리` : 금리·환율 거시 환경 및 섹터 수급 순환매 연계\n\n"
-        "4️⃣ **관심종목 관리**\n"
-        "• `/add <종목>` : 관심종목에 추가\n"
-        "• `/del <종목>` : 관심종목에서 삭제\n"
-        "• `/list` : 현재 등록된 관심종목 보기\n\n"
+        "4️⃣ **관심종목 & 포트폴리오 관리**\n"
+        "• `/add <종목>` / `/del <종목>` / `/list` : 관심종목 관리\n"
+        "• `/buy <종목> <매수단가> <수량>` : 보유 종목 매수 등록 (자동 손절·목표선 설정)\n"
+        "• `/sell <종목>` : 보유 종목 매도(삭제)\n"
+        "• `/portfolio` : 실시간 평가손익 및 가드레일 괴리율 조회\n"
+        "• `/stats` : 추천 시그널 T+5 / T+20 백테스트 승률 통계\n\n"
         "5️⃣ **단축 명령어 목록**\n"
         "• `/menu` : 메인 메뉴 버튼 호출\n"
         "• `/style` 또는 `/mode` : AI 진단 스타일 설정\n"
@@ -220,9 +230,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 async def watchlist_command_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Show current watchlist."""
-    us_watchlist = get_watchlist("us")
-    kr_watchlist = get_watchlist("kr")
-    summary = format_watchlist_summary(us_watchlist, kr_watchlist)
+    summary = await asyncio.to_thread(format_watchlist_summary)
     target = update.message or (update.callback_query.message if update.callback_query else None)
     if target:
         await safe_send_or_edit(target, summary, get_main_menu_keyboard())
@@ -265,13 +273,14 @@ async def add_command_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
     if market == "KR":
         kr_code = find_kr_ticker_code(target)
         target_code = kr_code if kr_code else target
-        success, msg = add_to_watchlist("kr", target_code)
+        success, msg = await asyncio.to_thread(add_to_watchlist, target_code, "kr")
     else:
-        success, msg = add_to_watchlist("us", target.upper())
+        success, msg = await asyncio.to_thread(add_to_watchlist, target.upper(), "us")
 
     reply_text = msg
     if success:
-        reply_text += f"\n\n{format_watchlist_summary()}"
+        summary = await asyncio.to_thread(format_watchlist_summary)
+        reply_text += f"\n\n{summary}"
 
     await safe_send_or_edit(update.message, reply_text, get_main_menu_keyboard())
 
@@ -289,51 +298,29 @@ async def del_command_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     query = " ".join(context.args)
-    success, msg = remove_from_watchlist(query)
+    success, msg = await asyncio.to_thread(remove_from_watchlist, query)
     reply_text = msg
     if success:
-        reply_text += f"\n\n{format_watchlist_summary()}"
+        summary = await asyncio.to_thread(format_watchlist_summary)
+        reply_text += f"\n\n{summary}"
 
     await safe_send_or_edit(update.message, reply_text, get_main_menu_keyboard())
 
 
-async def us_report_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Generate and send US market report or analyze specific US stock if args provided."""
-    target_message = update.message or (update.callback_query.message if update.callback_query else None)
-    if not target_message:
-        return
-
-    if context.args:
-        query_str = " ".join(context.args).strip().upper()
-        status_msg = await target_message.reply_text(f"⏳ **{query_str}** (미국장) 분석 중...")
-        report = analyze_us_stock(query_str)
-        await safe_send_or_edit(
-            target_message,
-            f"🔍 **[미국 종목 실시간 퀀트 분석]**\n\n{report}",
-            get_main_menu_keyboard(),
-            status_msg=status_msg
-        )
-        return
-
-    status_msg = await target_message.reply_text("⏳ 미국 증시 지수, 뉴스 및 AI 종합 시황을 분석 중입니다...")
+def _build_us_market_report_sync() -> str:
+    """Synchronous builder for full US market report (executed in worker thread)."""
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     report_header = f"🗽 **[미국 증시 데일리 분석 리포트]**\n📅 기준시각: `{now_str}`"
 
-    # 1. US Market Indices
     indices_data = get_us_market_indices()
     indices_summary = format_indices_summary(indices_data, title="미국 3대 시장 지수 현황")
 
-    # 2. US Market News
     news_items = get_us_market_news(limit=3)
     news_summary = format_news_summary(news_items, title="오늘의 미국 증시 핵심 뉴스")
 
-    # 3. Macro Context for Market Opinion
     macro_context = get_macro_indicators()
-
-    # 4. Gemini AI Market-Wide Opinion (Style-Aware & Macro-Linked)
     market_ai_opinion = generate_market_opinion("US", indices_data, news_items, macro_context=macro_context)
 
-    # 4. US Watchlist Stocks
     watchlist = get_watchlist("us")
     if watchlist:
         stock_reports = [analyze_us_stock(t) for t in watchlist]
@@ -350,56 +337,23 @@ async def us_report_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             f"• `/add <티커>` (예: `/add AAPL`, `/add TSLA`)로 관심종목을 추가해보세요!"
         )
 
-    full_report = f"{report_header}\n\n{indices_summary}\n\n{news_summary}\n\n{market_ai_opinion}\n\n{stocks_section}"
-    await safe_send_or_edit(target_message, full_report, get_main_menu_keyboard(), status_msg=status_msg)
+    return f"{report_header}\n\n{indices_summary}\n\n{news_summary}\n\n{market_ai_opinion}\n\n{stocks_section}"
 
 
-async def kr_report_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Generate and send KRX market report or analyze specific KR stock if args provided."""
-    target_message = update.message or (update.callback_query.message if update.callback_query else None)
-    if not target_message:
-        return
-
-    if context.args:
-        query_str = " ".join(context.args).strip()
-        kr_code = find_kr_ticker_code(query_str)
-        if not kr_code:
-            await safe_send_or_edit(
-                target_message,
-                f"❌ **'{query_str}'** 국내 종목을 찾을 수 없습니다.\n종목명 또는 6자리 코드를 입력해주세요.",
-                get_main_menu_keyboard()
-            )
-            return
-
-        status_msg = await target_message.reply_text(f"⏳ **{query_str}** (국내장) 분석 중...")
-        report = analyze_kr_stock(kr_code)
-        await safe_send_or_edit(
-            target_message,
-            f"🔍 **[국내 종목 실시간 퀀트 분석]**\n\n{report}",
-            get_main_menu_keyboard(),
-            status_msg=status_msg
-        )
-        return
-
-    status_msg = await target_message.reply_text("⏳ 국내 증시(KRX) 지수, 뉴스 및 AI 종합 시황을 분석 중입니다...")
+def _build_kr_market_report_sync() -> str:
+    """Synchronous builder for full KRX market report (executed in worker thread)."""
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     report_header = f"🏯 **[국내 증시(KRX) 데일리 분석 리포트]**\n📅 기준시각: `{now_str}`"
 
-    # 1. KR Market Indices
     indices_data = get_kr_market_indices()
     indices_summary = format_indices_summary(indices_data, title="국내 대표 시장 지수 현황")
 
-    # 2. KR Market News
     news_items = get_kr_market_news(limit=3)
     news_summary = format_news_summary(news_items, title="오늘의 국내 증시 핵심 뉴스")
 
-    # 3. Macro Context for Market Opinion
     macro_context = get_macro_indicators()
-
-    # 4. Gemini AI Market-Wide Opinion (Style-Aware & Macro-Linked)
     market_ai_opinion = generate_market_opinion("KR", indices_data, news_items, macro_context=macro_context)
 
-    # 4. KR Watchlist Stocks
     watchlist = get_watchlist("kr")
     if watchlist:
         stock_reports = [analyze_kr_stock(t) for t in watchlist]
@@ -416,38 +370,127 @@ async def kr_report_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             f"• `/add <종목명>` (예: `/add 삼성전자`, `/add 카카오`)로 관심종목을 추가해보세요!"
         )
 
-    full_report = f"{report_header}\n\n{indices_summary}\n\n{news_summary}\n\n{market_ai_opinion}\n\n{stocks_section}"
+    return f"{report_header}\n\n{indices_summary}\n\n{news_summary}\n\n{market_ai_opinion}\n\n{stocks_section}"
+
+
+async def _send_stock_analysis_response(
+    target_msg,
+    report_text: str,
+    chart_buf: Optional[io.BytesIO],
+    status_msg=None,
+) -> None:
+    """Send optional chart image followed by Markdown report safely."""
+    if chart_buf is not None:
+        try:
+            if status_msg:
+                try:
+                    await status_msg.delete()
+                except Exception:
+                    pass
+                status_msg = None
+            await target_msg.reply_photo(photo=chart_buf)
+        except Exception as e:
+            logger.warning(f"Failed to send chart photo: {e}")
+        finally:
+            try:
+                chart_buf.close()
+            except Exception:
+                pass
+
+    await safe_send_or_edit(target_msg, report_text, get_main_menu_keyboard(), status_msg=status_msg)
+
+
+async def us_report_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Generate and send US market report or analyze specific US stock if args provided."""
+    target_message = update.message or (update.callback_query.message if update.callback_query else None)
+    if not target_message:
+        return
+
+    if context.args:
+        query_str = " ".join(context.args).strip().upper()
+        status_msg = await target_message.reply_text(f"⏳ **{query_str}** (미국장) 차트 및 AI 정밀 분석 중...")
+        report, chart_buf = await asyncio.to_thread(analyze_us_stock_with_chart, query_str, True)
+        await _send_stock_analysis_response(
+            target_message,
+            f"🔍 **[미국 종목 실시간 퀀트 분석]**\n\n{report}",
+            chart_buf,
+            status_msg=status_msg,
+        )
+        return
+
+    status_msg = await target_message.reply_text("⏳ 미국 증시 지수, 뉴스 및 AI 종합 시황을 분석 중입니다...")
+    full_report = await asyncio.to_thread(_build_us_market_report_sync)
     await safe_send_or_edit(target_message, full_report, get_main_menu_keyboard(), status_msg=status_msg)
 
 
+async def kr_report_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Generate and send KRX market report or analyze specific KR stock if args provided."""
+    target_message = update.message or (update.callback_query.message if update.callback_query else None)
+    if not target_message:
+        return
+
+    if context.args:
+        query_str = " ".join(context.args).strip()
+        kr_code = await asyncio.to_thread(find_kr_ticker_code, query_str)
+        if not kr_code:
+            await safe_send_or_edit(
+                target_message,
+                f"❌ **'{query_str}'** 국내 종목을 찾을 수 없습니다.\n종목명 또는 6자리 코드를 입력해주세요.",
+                get_main_menu_keyboard()
+            )
+            return
+
+        status_msg = await target_message.reply_text(f"⏳ **{query_str}** (국내장) 차트 및 AI 정밀 분석 중...")
+        report, chart_buf = await asyncio.to_thread(analyze_kr_stock_with_chart, kr_code, True)
+        await _send_stock_analysis_response(
+            target_message,
+            f"🔍 **[국내 종목 실시간 퀀트 분석]**\n\n{report}",
+            chart_buf,
+            status_msg=status_msg,
+        )
+        return
+
+    status_msg = await target_message.reply_text("⏳ 국내 증시(KRX) 지수, 뉴스 및 AI 종합 시황을 분석 중입니다...")
+    full_report = await asyncio.to_thread(_build_kr_market_report_sync)
+    await safe_send_or_edit(target_message, full_report, get_main_menu_keyboard(), status_msg=status_msg)
+
+
+def _build_macro_report_sync() -> str:
+    macro_data = get_macro_indicators()
+    macro_summary = format_macro_summary(macro_data)
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    return f"🌐 **[글로벌 매크로 & 원자재 지표]**\n📅 기준시각: `{now_str}`\n\n{macro_summary}"
+
+
 async def macro_report_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Generate and send macro indicators summary."""
+    """Generate and send macro indicators summary asynchronously."""
     target_message = update.message or (update.callback_query.message if update.callback_query else None)
     if target_message:
         status_msg = await target_message.reply_text("⏳ 글로벌 매크로 지표를 수집 중입니다...")
-        macro_data = get_macro_indicators()
-        macro_summary = format_macro_summary(macro_data)
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        report = f"🌐 **[글로벌 매크로 & 원자재 지표]**\n📅 기준시각: `{now_str}`\n\n{macro_summary}"
+        report = await asyncio.to_thread(_build_macro_report_sync)
         await safe_send_or_edit(target_message, report, get_main_menu_keyboard(), status_msg=status_msg)
 
 
+def _build_screener_report_sync() -> str:
+    screen_data = run_quant_screener()
+    return format_screener_report(screen_data)
+
+
 async def screener_command_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Run multi-strategy quant screener and send report."""
+    """Run multi-strategy quant screener asynchronously."""
     target_message = update.message or (update.callback_query.message if update.callback_query else None)
     if target_message:
         status_msg = await target_message.reply_text("⏳ 퀀트 스크리너가 국내/미국 대표 종목을 분석 중입니다 (약 3~5초 소요)...")
-        screen_data = run_quant_screener()
-        report = format_screener_report(screen_data)
+        report = await asyncio.to_thread(_build_screener_report_sync)
         await safe_send_or_edit(target_message, report, get_main_menu_keyboard(), status_msg=status_msg)
 
 
 async def calendar_command_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Send economic calendar and earnings D-Day report."""
+    """Send economic calendar and earnings D-Day report asynchronously."""
     target_message = update.message or (update.callback_query.message if update.callback_query else None)
     if target_message:
         status_msg = await target_message.reply_text("⏳ 글로벌 경제 일정 및 실적 일정을 조회 중입니다...")
-        report = format_economic_calendar_report()
+        report = await asyncio.to_thread(format_economic_calendar_report)
         await safe_send_or_edit(target_message, report, get_main_menu_keyboard(), status_msg=status_msg)
 
 
@@ -524,39 +567,67 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
             await safe_send_or_edit(query.message, help_text, get_main_menu_keyboard())
 
 
+def process_stock_query_with_chart(query_text: str) -> Tuple[str, Optional[io.BytesIO]]:
+    """
+    Intelligently route and analyze stock query using Smart Classifier,
+    returning both the Markdown report and an in-memory chart card.
+    """
+    clean_text = query_text.strip()
+    if not clean_text:
+        return "⚠️ 검색할 종목명이나 티커를 입력해주세요.", None
+
+    market, target = route_stock_query(clean_text)
+
+    if market == "US":
+        report, chart_buf = analyze_us_stock_with_chart(target, with_chart=True)
+        if "데이터 수집 불가" not in report:
+            return f"🔍 **[미국 종목 실시간 퀀트 분석]**\n\n{report}", chart_buf
+        kr_code = find_kr_ticker_code(clean_text)
+        if kr_code:
+            kr_report, kr_chart = analyze_kr_stock_with_chart(kr_code, with_chart=True)
+            return f"🔍 **[국내 종목 실시간 퀀트 분석]**\n\n{kr_report}", kr_chart
+
+    elif market == "KR":
+        kr_code = find_kr_ticker_code(target)
+        if kr_code:
+            report, chart_buf = analyze_kr_stock_with_chart(kr_code, with_chart=True)
+            return f"🔍 **[국내 종목 실시간 퀀트 분석]**\n\n{report}", chart_buf
+        us_report, us_chart = analyze_us_stock_with_chart(clean_text.upper(), with_chart=True)
+        if "데이터 수집 불가" not in us_report:
+            return f"🔍 **[미국 종목 실시간 퀀트 분석]**\n\n{us_report}", us_chart
+
+    return (
+        f"❌ **'{clean_text}' 종목을 찾을 수 없습니다.**\n\n"
+        f"• **미국 티커 예시**: `AAPL`, `TSLA`, `ON`, `AI`, `OPEN`\n"
+        f"• **국내 종목 예시**: `삼성전자`, `리노공업`, `SB성보`, `005930`\n"
+        f"• **명시적 검색**: `/us ON` 또는 `/kr 성보`"
+    ), None
+
+
 def process_stock_query(query_text: str) -> str:
-    """
-    Intelligently route and analyze stock query using Smart Classifier.
-    """
+    """Text-only stock query helper (used by webhook server)."""
     clean_text = query_text.strip()
     if not clean_text:
         return "⚠️ 검색할 종목명이나 티커를 입력해주세요."
 
     market, target = route_stock_query(clean_text)
-
-    # 1. US Stock First Route (Alphabet-only query or explicit /us)
     if market == "US":
         report = analyze_us_stock(target)
         if "데이터 수집 불가" not in report:
             return f"🔍 **[미국 종목 실시간 퀀트 분석]**\n\n{report}"
-        # Secondary fallback: Check if user typed English name for KR stock (e.g., 'posco')
         kr_code = find_kr_ticker_code(clean_text)
         if kr_code:
             kr_report = analyze_kr_stock(kr_code)
             return f"🔍 **[국내 종목 실시간 퀀트 분석]**\n\n{kr_report}"
-
-    # 2. KRX Stock Route (Contains Hangul, 6-digits, or explicit /kr)
     elif market == "KR":
         kr_code = find_kr_ticker_code(target)
         if kr_code:
             report = analyze_kr_stock(kr_code)
             return f"🔍 **[국내 종목 실시간 퀀트 분석]**\n\n{report}"
-        # Secondary fallback: Check US
         us_report = analyze_us_stock(clean_text.upper())
         if "데이터 수집 불가" not in us_report:
             return f"🔍 **[미국 종목 실시간 퀀트 분석]**\n\n{us_report}"
 
-    # 3. Fallback: Not found
     return (
         f"❌ **'{clean_text}' 종목을 찾을 수 없습니다.**\n\n"
         f"• **미국 티커 예시**: `AAPL`, `TSLA`, `ON`, `AI`, `OPEN`\n"
@@ -565,8 +636,73 @@ def process_stock_query(query_text: str) -> str:
     )
 
 
+async def buy_command_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /buy <ticker/name> <price> <quantity>."""
+    if not update.message:
+        return
+    if not context.args or len(context.args) < 3:
+        await safe_send_or_edit(
+            update.message,
+            "⚠️ 사용법: `/buy <종목명/티커> <매수단가> <수량>`\n예시:\n• `/buy 삼성전자 72000 10`\n• `/buy NVDA 135.5 5`",
+            get_main_menu_keyboard(),
+        )
+        return
+
+    try:
+        qty = float(context.args[-1].replace(",", ""))
+        avg_p = float(context.args[-2].replace(",", ""))
+        query_str = " ".join(context.args[:-2]).strip()
+    except ValueError:
+        await safe_send_or_edit(
+            update.message,
+            "⚠️ 매수단가와 수량은 숫자로 입력해주세요.\n예시: `/buy AAPL 220.5 3`",
+            get_main_menu_keyboard(),
+        )
+        return
+
+    status_msg = await update.message.reply_text(f"⏳ **{query_str}** 포트폴리오 등록 및 ATR 가드레일 계산 중...")
+    _, msg = await asyncio.to_thread(buy_portfolio_position, query_str, avg_p, qty)
+    await safe_send_or_edit(update.message, msg, get_main_menu_keyboard(), status_msg=status_msg)
+
+
+async def sell_command_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /sell <ticker/name>."""
+    if not update.message:
+        return
+    if not context.args:
+        await safe_send_or_edit(
+            update.message,
+            "⚠️ 매도(삭제)할 종목명 또는 티커를 입력해주세요.\n예시: `/sell TSLA` 또는 `/sell 삼성전자`",
+            get_main_menu_keyboard(),
+        )
+        return
+
+    query_str = " ".join(context.args).strip()
+    _, msg = await asyncio.to_thread(sell_portfolio_position, query_str)
+    await safe_send_or_edit(update.message, msg, get_main_menu_keyboard())
+
+
+async def portfolio_command_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /portfolio command asynchronously."""
+    target_message = update.message or (update.callback_query.message if update.callback_query else None)
+    if not target_message:
+        return
+    status_msg = await target_message.reply_text("⏳ 보유 포트폴리오 실시간 평가손익 및 가드레일을 계산 중입니다...")
+    report = await asyncio.to_thread(format_portfolio_report)
+    await safe_send_or_edit(target_message, report, get_main_menu_keyboard(), status_msg=status_msg)
+
+
+async def stats_command_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /stats command asynchronously."""
+    target_message = update.message or (update.callback_query.message if update.callback_query else None)
+    if not target_message:
+        return
+    report = await asyncio.to_thread(format_signal_stats_report)
+    await safe_send_or_edit(target_message, report, get_main_menu_keyboard())
+
+
 async def check_command_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /check <query> command."""
+    """Handle /check <query> command with chart card."""
     if not context.args:
         if update.message:
             await safe_send_or_edit(
@@ -578,23 +714,23 @@ async def check_command_handler(update: Update, context: ContextTypes.DEFAULT_TY
 
     query_str = " ".join(context.args)
     if update.message:
-        status_msg = await update.message.reply_text(f"⏳ **{query_str}** 종목을 분석 중입니다...")
-        result_text = await asyncio.to_thread(process_stock_query, query_str)
-        await safe_send_or_edit(update.message, result_text, get_main_menu_keyboard(), status_msg=status_msg)
+        status_msg = await update.message.reply_text(f"⏳ **{query_str}** 차트 및 퀀트 정밀 분석 중입니다...")
+        result_text, chart_buf = await asyncio.to_thread(process_stock_query_with_chart, query_str)
+        await _send_stock_analysis_response(update.message, result_text, chart_buf, status_msg=status_msg)
 
 
 async def text_message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle arbitrary text inputs as stock queries with non-blocking async execution."""
+    """Handle arbitrary text inputs as stock queries with non-blocking async execution and chart card."""
     if not update.message or not update.message.text:
         return
 
     text = update.message.text.strip()
     if text.startswith("/"):
-        return  # Handled by command handlers
+        return
 
-    status_msg = await update.message.reply_text(f"⏳ **{text}** 분석 중...")
-    result_text = await asyncio.to_thread(process_stock_query, text)
-    await safe_send_or_edit(update.message, result_text, get_main_menu_keyboard(), status_msg=status_msg)
+    status_msg = await update.message.reply_text(f"⏳ **{text}** 차트 및 퀀트 분석 중...")
+    result_text, chart_buf = await asyncio.to_thread(process_stock_query_with_chart, text)
+    await _send_stock_analysis_response(update.message, result_text, chart_buf, status_msg=status_msg)
 
 
 def run_interactive_bot() -> None:
@@ -621,6 +757,10 @@ def run_interactive_bot() -> None:
     app.add_handler(CommandHandler(["style", "mode"], style_command_handler))
     app.add_handler(CommandHandler("add", add_command_handler))
     app.add_handler(CommandHandler(["del", "remove"], del_command_handler))
+    app.add_handler(CommandHandler("buy", buy_command_handler))
+    app.add_handler(CommandHandler("sell", sell_command_handler))
+    app.add_handler(CommandHandler(["portfolio", "pf"], portfolio_command_handler))
+    app.add_handler(CommandHandler("stats", stats_command_handler))
     app.add_handler(CommandHandler(["check", "stock"], check_command_handler))
 
     # Register Callback Query Handler for Buttons
@@ -628,6 +768,9 @@ def run_interactive_bot() -> None:
 
     # Register General Text Message Handler (auto stock detection)
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_message_handler))
+
+    # Register Proactive Alpha Push & Signal Tracking Jobs
+    register_scheduled_jobs(app)
 
     # Run polling loop
     app.run_polling(drop_pending_updates=True)
