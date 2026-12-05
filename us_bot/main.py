@@ -131,8 +131,10 @@ def analyze_us_stock_with_chart(ticker: str, with_chart: bool = True) -> Tuple[s
         except Exception:
             pass
 
-    ai_opinion = generate_structured_quant_opinion(metrics, mode=style)
+    ai_opinion = None
     chart_buf = generate_stock_chart_card(df, metrics) if with_chart else None
+    chart_png_bytes = chart_buf.getvalue() if chart_buf else None
+    ai_opinion = generate_structured_quant_opinion(metrics, mode=style, chart_png_bytes=chart_png_bytes)
 
     lines = [
         f"### 🇺🇸 **{name} ({ticker})**",

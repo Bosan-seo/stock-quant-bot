@@ -10,6 +10,8 @@ Automatically migrates legacy watchlist.json and user_config.json on first init.
 """
 import os
 import json
+import gzip
+import base64
 import sqlite3
 import logging
 import threading
@@ -20,6 +22,7 @@ logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_DB_PATH = os.path.join(PROJECT_ROOT, "data", "quant_bot.db")
+KNOWLEDGE_SEED_PATH = os.path.join(PROJECT_ROOT, "knowledge", "seed_knowledge.json.gz")
 LEGACY_WATCHLIST_JSON = os.path.join(PROJECT_ROOT, "watchlist.json")
 LEGACY_USER_CONFIG_JSON = os.path.join(PROJECT_ROOT, "user_config.json")
 
@@ -92,11 +95,34 @@ def init_db(db_path: Optional[str] = None) -> str:
                     price_20d REAL,
                     return_20d REAL
                 );
+
+                CREATE TABLE IF NOT EXISTS knowledge_docs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    filename TEXT NOT NULL,
+                    file_type TEXT NOT NULL,
+                    file_hash TEXT UNIQUE NOT NULL,
+                    char_count INTEGER NOT NULL,
+                    image_count INTEGER DEFAULT 0,
+                    summary TEXT,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS knowledge_chunks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    doc_id INTEGER NOT NULL,
+                    chunk_index INTEGER NOT NULL,
+                    chunk_type TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    embedding BLOB,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY(doc_id) REFERENCES knowledge_docs(id) ON DELETE CASCADE
+                );
                 """
             )
             conn.commit()
             if target_path not in _INITIALIZED_PATHS:
                 _migrate_legacy_json(conn, target_path)
+                _seed_knowledge_from_bundle(conn, target_path)
                 _INITIALIZED_PATHS.add(target_path)
         finally:
             conn.close()
@@ -439,5 +465,242 @@ def db_get_signal_stats() -> Dict[str, Any]:
                 "t20": calc_metrics([float(r["return_20d"]) for r in rows_20d]),
                 "recent": [dict(r) for r in recent_rows],
             }
+        finally:
+            conn.close()
+
+
+# ---------------- Knowledge Base (RAG) Operations ----------------
+
+def _seed_knowledge_from_bundle(conn: sqlite3.Connection, target_path: str) -> None:
+    """Seed pre-built knowledge docs/chunks from compressed bundle into default DB when empty."""
+    if os.path.abspath(target_path) != os.path.abspath(DEFAULT_DB_PATH):
+        return
+    if not os.path.exists(KNOWLEDGE_SEED_PATH):
+        return
+
+    cur = conn.execute("SELECT COUNT(*) AS cnt FROM knowledge_docs")
+    if cur.fetchone()["cnt"] > 0:
+        return
+
+    try:
+        with gzip.open(KNOWLEDGE_SEED_PATH, "rt", encoding="utf-8") as f:
+            bundle = json.load(f)
+
+        doc_id_map: Dict[int, int] = {}
+        for doc in bundle.get("docs", []):
+            c = conn.execute(
+                """
+                INSERT OR IGNORE INTO knowledge_docs
+                    (filename, file_type, file_hash, char_count, image_count, summary, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    doc["filename"], doc["file_type"], doc["file_hash"],
+                    doc["char_count"], doc.get("image_count", 0),
+                    doc.get("summary", ""), doc["created_at"],
+                ),
+            )
+            if c.lastrowid:
+                doc_id_map[doc["id"]] = c.lastrowid
+
+        for ch in bundle.get("chunks", []):
+            new_doc_id = doc_id_map.get(ch["doc_id"])
+            if not new_doc_id:
+                continue
+            emb_blob = base64.b64decode(ch["embedding_b64"]) if ch.get("embedding_b64") else None
+            conn.execute(
+                """
+                INSERT INTO knowledge_chunks (doc_id, chunk_index, chunk_type, content, embedding, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (new_doc_id, ch["chunk_index"], ch["chunk_type"], ch["content"], emb_blob, ch["created_at"]),
+            )
+
+        playbook = bundle.get("trading_playbook")
+        if playbook:
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('trading_playbook', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (playbook,),
+            )
+        conn.commit()
+        logger.info(f"Seeded {len(doc_id_map)} knowledge docs from {KNOWLEDGE_SEED_PATH}.")
+    except Exception as e:
+        logger.warning(f"Knowledge seed import warning: {e}")
+
+
+def export_knowledge_seed(seed_path: str = KNOWLEDGE_SEED_PATH) -> str:
+    """Export knowledge_docs, knowledge_chunks, and trading_playbook to compressed JSON for deployment."""
+    ensure_initialized()
+    os.makedirs(os.path.dirname(seed_path), exist_ok=True)
+    with _DB_LOCK:
+        conn = get_connection()
+        try:
+            docs = [dict(r) for r in conn.execute("SELECT * FROM knowledge_docs ORDER BY id ASC").fetchall()]
+            chunk_rows = conn.execute("SELECT * FROM knowledge_chunks ORDER BY id ASC").fetchall()
+            chunks = []
+            for r in chunk_rows:
+                d = dict(r)
+                emb = d.pop("embedding", None)
+                d["embedding_b64"] = base64.b64encode(emb).decode("ascii") if emb else ""
+                chunks.append(d)
+            pb_row = conn.execute("SELECT value FROM settings WHERE key = 'trading_playbook'").fetchone()
+            playbook = pb_row["value"] if pb_row else ""
+        finally:
+            conn.close()
+
+    bundle = {"docs": docs, "chunks": chunks, "trading_playbook": playbook}
+    with gzip.open(seed_path, "wt", encoding="utf-8") as f:
+        json.dump(bundle, f, ensure_ascii=False)
+    return seed_path
+
+
+def import_knowledge_seed_bytes(raw_gz_bytes: bytes) -> Dict[str, Any]:
+    """Import compressed knowledge seed JSON (.json.gz) into the active SQLite DB."""
+    ensure_initialized()
+    bundle = json.loads(gzip.decompress(raw_gz_bytes).decode("utf-8"))
+    imported_docs = 0
+    imported_chunks = 0
+
+    with _DB_LOCK:
+        conn = get_connection()
+        try:
+            doc_id_map: Dict[int, int] = {}
+            for doc in bundle.get("docs", []):
+                existing = conn.execute(
+                    "SELECT id FROM knowledge_docs WHERE file_hash = ?",
+                    (doc["file_hash"],),
+                ).fetchone()
+                if existing:
+                    continue
+                c = conn.execute(
+                    """
+                    INSERT INTO knowledge_docs
+                        (filename, file_type, file_hash, char_count, image_count, summary, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        doc["filename"], doc["file_type"], doc["file_hash"],
+                        doc["char_count"], doc.get("image_count", 0),
+                        doc.get("summary", ""), doc["created_at"],
+                    ),
+                )
+                if c.lastrowid:
+                    doc_id_map[doc["id"]] = c.lastrowid
+                    imported_docs += 1
+
+            for ch in bundle.get("chunks", []):
+                new_doc_id = doc_id_map.get(ch["doc_id"])
+                if not new_doc_id:
+                    continue
+                emb_blob = base64.b64decode(ch["embedding_b64"]) if ch.get("embedding_b64") else None
+                conn.execute(
+                    """
+                    INSERT INTO knowledge_chunks (doc_id, chunk_index, chunk_type, content, embedding, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (new_doc_id, ch["chunk_index"], ch["chunk_type"], ch["content"], emb_blob, ch["created_at"]),
+                )
+                imported_chunks += 1
+
+            playbook = bundle.get("trading_playbook")
+            if playbook:
+                conn.execute(
+                    "INSERT INTO settings (key, value) VALUES ('trading_playbook', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (playbook,),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+    return {
+        "status": "seed_imported",
+        "docs_imported": imported_docs,
+        "chunks_imported": imported_chunks,
+    }
+
+
+def db_get_knowledge_doc_by_hash(file_hash: str) -> Optional[Dict[str, Any]]:
+    ensure_initialized()
+    with _DB_LOCK:
+        conn = get_connection()
+        try:
+            row = conn.execute("SELECT * FROM knowledge_docs WHERE file_hash = ?", (file_hash,)).fetchone()
+            return dict(row) if row else None
+        finally:
+            conn.close()
+
+
+def db_insert_knowledge_doc(
+    filename: str,
+    file_type: str,
+    file_hash: str,
+    char_count: int,
+    image_count: int,
+    summary: str,
+    chunks: List[Dict[str, Any]],
+) -> int:
+    ensure_initialized()
+    now_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with _DB_LOCK:
+        conn = get_connection()
+        try:
+            # Replace if filename exists with old hash or insert fresh
+            cur = conn.execute(
+                """
+                INSERT INTO knowledge_docs (filename, file_type, file_hash, char_count, image_count, summary, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (filename, file_type, file_hash, char_count, image_count, summary, now_iso),
+            )
+            doc_id = cur.lastrowid
+            for idx, ch in enumerate(chunks):
+                conn.execute(
+                    """
+                    INSERT INTO knowledge_chunks (doc_id, chunk_index, chunk_type, content, embedding, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (doc_id, idx, ch.get("chunk_type", "text"), ch["content"], ch.get("embedding"), now_iso),
+                )
+            conn.commit()
+            return doc_id
+        finally:
+            conn.close()
+
+
+def db_list_knowledge_docs() -> List[Dict[str, Any]]:
+    ensure_initialized()
+    with _DB_LOCK:
+        conn = get_connection()
+        try:
+            rows = conn.execute(
+                """
+                SELECT d.*, COUNT(c.id) AS chunk_count
+                FROM knowledge_docs d
+                LEFT JOIN knowledge_chunks c ON c.doc_id = d.id
+                GROUP BY d.id
+                ORDER BY d.id ASC
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+
+def db_load_all_knowledge_chunks() -> List[Dict[str, Any]]:
+    ensure_initialized()
+    with _DB_LOCK:
+        conn = get_connection()
+        try:
+            rows = conn.execute(
+                """
+                SELECT c.id, c.doc_id, d.filename, c.chunk_index, c.chunk_type, c.content, c.embedding
+                FROM knowledge_chunks c
+                JOIN knowledge_docs d ON d.id = c.doc_id
+                ORDER BY c.id ASC
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
         finally:
             conn.close()

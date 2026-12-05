@@ -35,6 +35,7 @@ ENV/
 *.log
 bot.log
 data/
+knowledge/
 *.db
 *.db-wal
 *.db-shm

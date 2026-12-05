@@ -147,8 +147,9 @@ def analyze_kr_stock_with_chart(ticker_code: str, with_chart: bool = True) -> Tu
         except Exception:
             pass
 
-    ai_opinion = generate_structured_quant_opinion(metrics, mode=style)
     chart_buf = generate_stock_chart_card(df, metrics) if with_chart else None
+    chart_png_bytes = chart_buf.getvalue() if chart_buf else None
+    ai_opinion = generate_structured_quant_opinion(metrics, mode=style, chart_png_bytes=chart_png_bytes)
 
     lines = [
         f"### 🇰🇷 **{name} ({ticker_code})**",

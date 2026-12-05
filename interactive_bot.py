@@ -66,6 +66,13 @@ from core.portfolio import (
     format_signal_stats_report,
 )
 from core.scheduler import register_scheduled_jobs
+from core.rag_engine import (
+    ingest_document_bytes,
+    rebuild_trading_playbook,
+    answer_knowledge_question,
+    format_knowledge_docs_summary,
+)
+from core.database import import_knowledge_seed_bytes
 
 # Configure logging
 logging.basicConfig(
@@ -217,12 +224,11 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "• `/sell <종목>` : 보유 종목 매도(삭제)\n"
         "• `/portfolio` : 실시간 평가손익 및 가드레일 괴리율 조회\n"
         "• `/stats` : 추천 시그널 T+5 / T+20 백테스트 승률 통계\n\n"
-        "5️⃣ **단축 명령어 목록**\n"
-        "• `/menu` : 메인 메뉴 버튼 호출\n"
-        "• `/style` 또는 `/mode` : AI 진단 스타일 설정\n"
-        "• `/screen` : 퀀트 유망주 실시간 스크리너\n"
-        "• `/calendar` : 경제 캘린더 & 실적 D-Day\n"
-        "• `/us <티커>` / `/kr <종목>` : 특정 종목 직통 분석"
+        "5️⃣ **단축 명령어 & 내 자료 RAG 지식 베이스**\n"
+        "• `/docs` : 학습된 내 금융자료(.mhtml/.pdf/.md/.txt) 및 플레이북 보기\n"
+        "• `/ask <질문>` : 학습 자료 기반 Q&A (예: `/ask 빗각의 절대원칙이 뭐야?`)\n"
+        "• 채팅창에 파일(`.mhtml`, `.pdf`, `.md`, `.txt`, `.zip`)을 직접 보내면 즉시 추가 학습!\n"
+        "• `/menu` / `/style` / `/screen` / `/calendar`"
     )
     if update.message:
         await safe_send_or_edit(update.message, help_text, get_main_menu_keyboard())
@@ -701,6 +707,94 @@ async def stats_command_handler(update: Update, context: ContextTypes.DEFAULT_TY
     await safe_send_or_edit(target_message, report, get_main_menu_keyboard())
 
 
+async def docs_command_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /docs command to inspect learned financial knowledge base."""
+    target_message = update.message or (update.callback_query.message if update.callback_query else None)
+    if not target_message:
+        return
+    report = await asyncio.to_thread(format_knowledge_docs_summary)
+    await safe_send_or_edit(target_message, report, get_main_menu_keyboard())
+
+
+async def ask_command_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /ask <question> against user's uploaded financial knowledge base."""
+    if not update.message:
+        return
+    if not context.args:
+        await safe_send_or_edit(
+            update.message,
+            "⚠️ 질문 내용을 입력해주세요.\n예시:\n• `/ask 빗각의 절대원칙이 뭐야?`\n• `/ask 이동평균선 매수 타점 정리해줘`",
+            get_main_menu_keyboard(),
+        )
+        return
+
+    question = " ".join(context.args).strip()
+    status_msg = await update.message.reply_text("⏳ 학습된 금융자료에서 관련 내용을 검색 및 분석 중입니다...")
+    answer = await asyncio.to_thread(answer_knowledge_question, question)
+    await safe_send_or_edit(update.message, answer, get_main_menu_keyboard(), status_msg=status_msg)
+
+
+def _ingest_and_refresh_playbook_sync(filename: str, raw_bytes: bytes) -> dict:
+    res = ingest_document_bytes(filename, raw_bytes, analyze_images=True)
+    if res.get("status") == "ok" or res.get("total_ingested", 0) > 0:
+        rebuild_trading_playbook()
+    return res
+
+
+async def document_upload_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle uploaded .mhtml, .pdf, .md, .txt, .zip, or .gz seed files in Telegram chat."""
+    if not update.message or not update.message.document:
+        return
+    doc = update.message.document
+    fname = doc.file_name or "uploaded_file"
+    ext = os.path.splitext(fname)[1].lower()
+    if ext not in (".mhtml", ".pdf", ".md", ".txt", ".zip", ".gz"):
+        await safe_send_or_edit(
+            update.message,
+            f"⚠️ 지원하지 않는 파일 형식(`{ext}`)입니다.\n지원 형식: `.mhtml`, `.pdf`, `.md`, `.txt`, `.zip`, `.gz`",
+            get_main_menu_keyboard(),
+        )
+        return
+
+    status_msg = await update.message.reply_text(f"⏳ `{fname}` 다운로드 및 지식 베이스 반영 중...")
+    tg_file = await context.bot.get_file(doc.file_id)
+    raw_bytes = bytes(await tg_file.download_as_bytearray())
+
+    if ext == ".gz":
+        res = await asyncio.to_thread(import_knowledge_seed_bytes, raw_bytes)
+        reply = (
+            f"✅ **사전 학습된 지식 시드 DB 일괄 반영 완료!**\n"
+            f"• 파일명: `{fname}`\n"
+            f"• 추가된 문서: `{res.get('docs_imported', 0)}개` | 지식 청크: `{res.get('chunks_imported', 0)}개`\n\n"
+            f"`/docs` 로 학습 목록을 확인하거나 종목명·`/ask` 로 바로 질문해 보세요!"
+        )
+        await safe_send_or_edit(update.message, reply, get_main_menu_keyboard(), status_msg=status_msg)
+        return
+
+    res = await asyncio.to_thread(_ingest_and_refresh_playbook_sync, fname, raw_bytes)
+
+    status = res.get("status")
+    if status == "ok":
+        reply = (
+            f"✅ **새 금융자료 학습 완료!**\n"
+            f"• 파일명: `{fname}`\n"
+            f"• 추출 텍스트: `{res.get('char_count', 0):,}자` | 차트 이미지: `{res.get('image_count', 0)}장` (해설 `{res.get('visual_insights', 0)}건`)\n"
+            f"• 저장 청크: `{res.get('chunk_count', 0)}개` | 플레이북 자동 갱신 완료\n\n"
+            f"이제 종목을 물어보시면 이 자료 기준을 반영해 분석합니다!"
+        )
+    elif status == "zip_processed":
+        reply = (
+            f"✅ **ZIP 일괄 학습 완료!**\n"
+            f"• 파일명: `{fname}` | 신규 학습 문서: `{res.get('total_ingested', 0)}개`"
+        )
+    elif status == "skipped_duplicate":
+        reply = f"ℹ️ `{fname}` 파일은 이미 동일한 내용으로 지식 베이스에 학습되어 있습니다."
+    else:
+        reply = f"⚠️ `{fname}` 처리 결과: `{status}`"
+
+    await safe_send_or_edit(update.message, reply, get_main_menu_keyboard(), status_msg=status_msg)
+
+
 async def check_command_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /check <query> command with chart card."""
     if not context.args:
@@ -761,10 +855,15 @@ def run_interactive_bot() -> None:
     app.add_handler(CommandHandler("sell", sell_command_handler))
     app.add_handler(CommandHandler(["portfolio", "pf"], portfolio_command_handler))
     app.add_handler(CommandHandler("stats", stats_command_handler))
+    app.add_handler(CommandHandler("docs", docs_command_handler))
+    app.add_handler(CommandHandler("ask", ask_command_handler))
     app.add_handler(CommandHandler(["check", "stock"], check_command_handler))
 
     # Register Callback Query Handler for Buttons
     app.add_handler(CallbackQueryHandler(button_callback_handler))
+
+    # Register Document Upload Handler (.mhtml, .pdf, .md, .txt, .zip)
+    app.add_handler(MessageHandler(filters.Document.ALL, document_upload_handler))
 
     # Register General Text Message Handler (auto stock detection)
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_message_handler))
